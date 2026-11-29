@@ -24,10 +24,10 @@ Production bot is the **Rust (serenity + sqlx/SQLite)** app in `src/`. Command p
 | 🤖 AI chat | `$ask <prompt>`, **replies when you @mention the bot**, optional always-on channels. OpenAI-compatible. |
 
 ## AI feature
-Set `AI_API_KEY`. Works with any OpenAI-compatible endpoint:
+Set `OPENAI_API_KEY` (or `AI_API_KEY`). Works with any OpenAI-compatible endpoint:
 ```
 AI_ENABLED=true
-AI_API_KEY=...
+OPENAI_API_KEY=...
 AI_BASE_URL=https://api.openai.com/v1
 AI_MODEL=gpt-4o-mini
 AI_MENTION_REPLY=true            # reply when @mentioned

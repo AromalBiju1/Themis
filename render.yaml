@@ -58,6 +58,8 @@ services:
       # ── AI chat (optional; enables $ask + @mention replies) ──────────────
       - key: AI_ENABLED
         value: "true"
+      - key: OPENAI_API_KEY
+        sync: false
       - key: AI_API_KEY
         sync: false
       - key: AI_BASE_URL

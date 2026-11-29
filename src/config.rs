@@ -70,7 +70,9 @@ impl Config {
             autorole_id:      parse_int("AUTOROLE_ID", 0),
 
             ai_enabled:       parse_bool("AI_ENABLED", true),
-            ai_api_key:       env::var("AI_API_KEY").or_else(|_| env::var("OPENAI_API_KEY")).unwrap_or_default(),
+            ai_api_key:       env::var("OPENAI_API_KEY").ok().filter(|s| !s.trim().is_empty())
+                                .or_else(|| env::var("AI_API_KEY").ok().filter(|s| !s.trim().is_empty()))
+                                .unwrap_or_default(),
             ai_base_url:      env::var("AI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
             ai_model:         env::var("AI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string()),
             ai_system_prompt: env::var("AI_SYSTEM_PROMPT").unwrap_or_else(|_| "You are a friendly, helpful AI assistant chatting inside a Discord server. Keep replies concise and conversational. Never claim to be human.".to_string()),
