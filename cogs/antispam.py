@@ -157,7 +157,7 @@ class Antispam(commands.Cog):
     @commands.command(name="raidoff")
     async def raidoff(self, ctx):
         """Manually disable raid mode."""
-        from utils import is_mod
+        from utils.utils import is_mod
         if not is_mod(ctx.author):
             return
         await self._disable_raid_mode(ctx.guild)

@@ -86,6 +86,84 @@ pub async fn init_db(pool: &SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await;
 
+    // ── MEE6-style extras ───────────────────────────────────────────────────
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS xp (
+            guild_id     INTEGER NOT NULL,
+            user_id      INTEGER NOT NULL,
+            xp           INTEGER NOT NULL DEFAULT 0,
+            level        INTEGER NOT NULL DEFAULT 0,
+            last_xp_ts   INTEGER NOT NULL DEFAULT 0,
+            total_msgs   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (guild_id, user_id)
+        )"
+    ).execute(pool).await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS level_roles (
+            guild_id INTEGER NOT NULL,
+            level    INTEGER NOT NULL,
+            role_id  INTEGER NOT NULL,
+            PRIMARY KEY (guild_id, level)
+        )"
+    ).execute(pool).await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS leveling_config (
+            guild_id         INTEGER PRIMARY KEY,
+            enabled          INTEGER NOT NULL DEFAULT 1,
+            announce_channel INTEGER NOT NULL DEFAULT 0,
+            announce         INTEGER NOT NULL DEFAULT 1,
+            xp_min           INTEGER NOT NULL DEFAULT 15,
+            xp_max           INTEGER NOT NULL DEFAULT 25,
+            cooldown_secs    INTEGER NOT NULL DEFAULT 60,
+            message          TEXT NOT NULL DEFAULT '🎉 {user} reached level **{level}**!'
+        )"
+    ).execute(pool).await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS custom_commands (
+            guild_id INTEGER NOT NULL,
+            name     TEXT    NOT NULL,
+            response TEXT    NOT NULL,
+            PRIMARY KEY (guild_id, name)
+        )"
+    ).execute(pool).await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS word_filters (
+            guild_id INTEGER NOT NULL,
+            word     TEXT    NOT NULL,
+            PRIMARY KEY (guild_id, word)
+        )"
+    ).execute(pool).await?;
+
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS reminders (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            guild_id   INTEGER NOT NULL,
+            channel_id INTEGER NOT NULL,
+            user_id    INTEGER NOT NULL,
+            remind_at  INTEGER NOT NULL,
+            content    TEXT    NOT NULL
+        )"
+    ).execute(pool).await?;
+
+    // Own message cache so we can log deleted message contents reliably
+    // (serenity's cache can miss messages; e.g. admin-deleted messages).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS message_cache (
+            message_id INTEGER PRIMARY KEY,
+            guild_id   INTEGER,
+            channel_id INTEGER NOT NULL,
+            author_id  INTEGER NOT NULL,
+            author_tag TEXT    NOT NULL,
+            author_bot INTEGER NOT NULL DEFAULT 0,
+            content    TEXT    NOT NULL,
+            ts         INTEGER NOT NULL
+        )"
+    ).execute(pool).await?;
+
     Ok(())
 }
 
@@ -286,8 +364,9 @@ pub async fn set_welcome_image(
     image_data: Option<&[u8]>,
 ) -> anyhow::Result<()> {
     sqlx::query(
+        // COALESCE: a NULL image_data never wipes previously cached bytes.
         "INSERT INTO welcome_config (guild_id, channel_id, message, image_url, image_data, enabled) VALUES (?, 0, '', ?, ?, 1)
-         ON CONFLICT(guild_id) DO UPDATE SET image_url=EXCLUDED.image_url, image_data=EXCLUDED.image_data"
+         ON CONFLICT(guild_id) DO UPDATE SET image_url=EXCLUDED.image_url, image_data=COALESCE(EXCLUDED.image_data, welcome_config.image_data)"
     )
     .bind(guild_id)
     .bind(image_url)
@@ -632,3 +711,68 @@ pub async fn get_seen_video_count(
     Ok(row.get::<i64, _>("cnt"))
 }
 
+
+// ── Message cache (reliable deleted-message logging) ─────────────────────────
+
+pub async fn cache_message(
+    pool: &SqlitePool,
+    message_id: i64, guild_id: Option<i64>, channel_id: i64,
+    author_id: i64, author_tag: &str, author_bot: bool, content: &str, ts: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO message_cache (message_id, guild_id, channel_id, author_id, author_tag, author_bot, content, ts)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(message_id) DO UPDATE SET content=EXCLUDED.content"
+    )
+    .bind(message_id).bind(guild_id).bind(channel_id).bind(author_id).bind(author_tag).bind(author_bot as i64).bind(content).bind(ts)
+    .execute(pool).await?;
+    Ok(())
+}
+
+pub struct CachedMessage { pub author_id: i64, pub author_tag: String, pub author_bot: bool, pub content: String }
+
+pub async fn get_cached_message(pool: &SqlitePool, message_id: i64) -> Option<CachedMessage> {
+    let r = sqlx::query("SELECT author_id, author_tag, author_bot, content FROM message_cache WHERE message_id=?")
+        .bind(message_id).fetch_optional(pool).await.ok().flatten()?;
+    Some(CachedMessage {
+        author_id: r.get::<i64, _>("author_id"),
+        author_tag: r.get::<String, _>("author_tag"),
+        author_bot: r.get::<i64, _>("author_bot") != 0,
+        content: r.get::<String, _>("content"),
+    })
+}
+
+pub async fn record_deleted_message(pool: &SqlitePool, channel_id: i64, author: &str, content: &str) -> anyhow::Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS deleted_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER NOT NULL, author TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER NOT NULL)").execute(pool).await?;
+    sqlx::query("INSERT INTO deleted_messages (channel_id, author, content, ts) VALUES (?, ?, ?, ?)")
+        .bind(channel_id).bind(author).bind(content).bind(chrono::Utc::now().timestamp()).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn last_deleted_message(pool: &SqlitePool, channel_id: i64) -> Option<(String, String)> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS deleted_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER NOT NULL, author TEXT NOT NULL, content TEXT NOT NULL, ts INTEGER NOT NULL)").execute(pool).await.ok()?;
+    let r = sqlx::query("SELECT author, content FROM deleted_messages WHERE channel_id=? ORDER BY id DESC LIMIT 1")
+        .bind(channel_id).fetch_optional(pool).await.ok().flatten()?;
+    Some((r.get::<String, _>("author"), r.get::<String, _>("content")))
+}
+
+#[cfg(test)]
+mod welcome_image_tests {
+    #[tokio::test]
+    async fn set_welcome_image_does_not_wipe_cached_bytes() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:").await.unwrap();
+        crate::db::init_db(&pool).await.unwrap();
+
+        // First set WITH bytes (cache an image).
+        crate::db::set_welcome_image(&pool, 1, "http://x/y.png", Some(b"PNGBYTES".as_slice())).await.unwrap();
+        let c = crate::db::get_welcome_config(&pool, 1).await.unwrap().unwrap();
+        assert_eq!(c.image_data.as_deref(), Some(b"PNGBYTES".as_slice()), "bytes should be cached");
+
+        // Re-set with None (e.g. download failed) must NOT wipe cached bytes.
+        crate::db::set_welcome_image(&pool, 1, "http://x/z.png", None).await.unwrap();
+        let c = crate::db::get_welcome_config(&pool, 1).await.unwrap().unwrap();
+        assert_eq!(c.image_data.as_deref(), Some(b"PNGBYTES".as_slice()), "cached bytes must survive a NULL update");
+        assert_eq!(c.image_url.as_deref(), Some("http://x/z.png"));
+    }
+}

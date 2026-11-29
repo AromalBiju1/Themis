@@ -11,11 +11,13 @@ pub struct GoodbyeCmds;
 #[command]
 #[description = "Configure goodbye settings: $goodbye channel #ch | text <msg> | toggle | status"]
 pub async fn goodbye(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult {
-    let data = ctx.data.read().await;
-    let bot_data = data.get::<BotData>().unwrap();
-    let cfg = &bot_data.config;
+    let (cfg, pool) = {
+        let data = ctx.data.read().await;
+        let bot_data = data.get::<BotData>().unwrap();
+        (bot_data.config.clone(), bot_data.db.clone())
+    };
 
-    if !check_user_mod(ctx, msg, cfg).await {
+    if !check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
@@ -29,7 +31,7 @@ pub async fn goodbye(ctx: &Context, msg: &Message, mut args: Args) -> CommandRes
     if sub == "set" {
         sub = args.single::<String>().unwrap_or_default().to_lowercase();
     }
-    let pool = &bot_data.db;
+    let pool = &pool;
 
     match sub.as_str() {
         "channel" | "ch" | "set_channel" | "setchannel" => {
@@ -65,11 +67,13 @@ pub async fn goodbye(ctx: &Context, msg: &Message, mut args: Args) -> CommandRes
 #[command]
 #[description = "Send a test goodbye message embed."]
 pub async fn goodbyetest(ctx: &Context, msg: &Message) -> CommandResult {
-    let data = ctx.data.read().await;
-    let bot_data = data.get::<BotData>().unwrap();
-    let cfg = &bot_data.config;
+    let (cfg, pool) = {
+        let data = ctx.data.read().await;
+        let bot_data = data.get::<BotData>().unwrap();
+        (bot_data.config.clone(), bot_data.db.clone())
+    };
 
-    if !check_user_mod(ctx, msg, cfg).await {
+    if !check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
@@ -79,7 +83,7 @@ pub async fn goodbyetest(ctx: &Context, msg: &Message) -> CommandResult {
         None => return Ok(()),
     };
 
-    let goodbye_cfg = db::get_goodbye_config(&bot_data.db, guild_id.get() as i64).await?;
+    let goodbye_cfg = db::get_goodbye_config(&pool, guild_id.get() as i64).await?;
     let goodbye_cfg = match goodbye_cfg {
         Some(c) => c,
         None => {

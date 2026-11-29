@@ -8,7 +8,8 @@ static PROCESSING: std::sync::LazyLock<Mutex<HashSet<u64>>> =
 
 /// Called from the top-level EventHandler on every message.
 pub async fn handle_message(ctx: &Context, msg: &Message) {
-    let (mod_log_channel, is_immune) = {
+    // Snapshot config and drop the lock before any await.
+    let (mod_log_channel, cfg) = {
         let data = ctx.data.read().await;
         let bot_data = data.get::<BotData>().unwrap();
         let cfg = &bot_data.config;
@@ -20,9 +21,10 @@ pub async fn handle_message(ctx: &Context, msg: &Message) {
             return;
         }
 
-        let is_immune = crate::utils::check_user_immune(ctx, msg, cfg).await;
-        (cfg.mod_log_channel, is_immune)
+        (cfg.mod_log_channel, cfg.clone())
     };
+
+    let is_immune = crate::utils::check_user_immune(ctx, msg, &cfg).await;
 
     if msg.guild_id.is_none() {
         return;

@@ -127,10 +127,12 @@ pub async fn roleinfo(ctx: &Context, msg: &Message, mut args: Args) -> CommandRe
 #[command]
 #[description = "Lock down a text channel by revoking SendMessages for @everyone."]
 pub async fn lock(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult {
-    let data = ctx.data.read().await;
-    let cfg = &data.get::<crate::BotData>().unwrap().config;
+    let cfg = {
+        let data = ctx.data.read().await;
+        data.get::<crate::BotData>().unwrap().config.clone()
+    };
 
-    if !check_user_mod(ctx, msg, cfg).await {
+    if !check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
@@ -163,10 +165,12 @@ pub async fn lock(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult
 #[command]
 #[description = "Unlock a text channel by restoring SendMessages for @everyone."]
 pub async fn unlock(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult {
-    let data = ctx.data.read().await;
-    let cfg = &data.get::<crate::BotData>().unwrap().config;
+    let cfg = {
+        let data = ctx.data.read().await;
+        data.get::<crate::BotData>().unwrap().config.clone()
+    };
 
-    if !check_user_mod(ctx, msg, cfg).await {
+    if !check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }

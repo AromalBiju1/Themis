@@ -99,6 +99,11 @@ pub async fn parse_channel_from_args(
 }
 
 /// Robustly check if a message author is immune (cache -> partial member -> HTTP fetch).
+///
+/// Immune = bot, guild administrator (resolved against guild roles), guild
+/// owner, or holder of an `IMMUNE_ROLE_IDS` role. We never rely on
+/// `member.permissions` being populated — serenity leaves it `None` on cached
+/// members — so administrators are always detected correctly.
 pub async fn check_user_immune(ctx: &Context, msg: &Message, cfg: &crate::config::Config) -> bool {
     if msg.author.bot {
         return true;
@@ -108,20 +113,53 @@ pub async fn check_user_immune(ctx: &Context, msg: &Message, cfg: &crate::config
         None => return false,
     };
 
-    // 1. Check cache
-    if let Some(guild) = ctx.cache.guild(guild_id) {
-        if let Some(member) = guild.members.get(&msg.author.id) {
-            return cfg.is_immune(member);
+    // 1. Cached guild + cached member: full role resolution, no network.
+    //    Compute synchronously and drop cache refs before any `.await`.
+    enum Cached { Decision(bool), Unknown }
+    let cached_decision = {
+        let cached = ctx.cache.guild(guild_id);
+        match cached.as_ref() {
+            Some(guild) => {
+                if guild.owner_id == msg.author.id {
+                    Cached::Decision(true)
+                } else if let Some(member) = guild.members.get(&msg.author.id) {
+                    // Cached member present — trust it (no need for network),
+                    // but cross-check the event's partial member too.
+                    let pm = msg.member.as_deref();
+                    let immune = cfg.member_is_immune(guild, member)
+                        || pm.map(|pm| pm.roles.iter().any(|r| cfg.immune_role_ids.contains(&r.get()))).unwrap_or(false)
+                        || pm.map(|pm| cfg.partial_is_admin(guild, msg.author.id, pm)).unwrap_or(false);
+                    Cached::Decision(immune)
+                } else { Cached::Unknown }
+            }
+            None => Cached::Unknown,
+        }
+    };
+    if let Cached::Decision(d) = cached_decision {
+        return d;
+    }
+
+    // 2. PartialMember attached to the message event.
+    if let Some(pm) = msg.member.as_deref() {
+        if cfg.is_immune_partial(&msg.author, Some(pm)) {
+            return true;
+        }
+        // Resolve admin from partial roles against cached guild (sync).
+        let partial_admin = ctx.cache.guild(guild_id).as_ref()
+            .map(|guild| cfg.partial_is_admin(guild, msg.author.id, pm)
+                || pm.roles.iter().any(|r| cfg.immune_role_ids.contains(&r.get())))
+            .unwrap_or(false);
+        if partial_admin {
+            return true;
         }
     }
 
-    // 2. Check PartialMember attached to message
-    if cfg.is_immune_partial(&msg.author, msg.member.as_deref()) {
-        return true;
-    }
-
-    // 3. Fallback to HTTP fetch
+    // 3. Fallback to HTTP fetch.
     if let Ok(member) = guild_id.member(&ctx.http, msg.author.id).await {
+        let cached = ctx.cache.guild(guild_id);
+        if let Some(guild) = cached.as_ref() {
+            return cfg.member_is_immune(guild, &member);
+        }
         return cfg.is_immune(&member);
     }
 
@@ -134,23 +172,83 @@ pub async fn check_user_mod(ctx: &Context, msg: &Message, cfg: &crate::config::C
         Some(g) => g,
         None => return false,
     };
+    check_user_mod_parts(ctx, guild_id, msg.author.id, msg.member.as_deref(), cfg).await
+}
 
-    // 1. Check cache
-    if let Some(guild) = ctx.cache.guild(guild_id) {
-        if let Some(member) = guild.members.get(&msg.author.id) {
-            return cfg.is_mod(member);
+/// Same as [`check_user_mod`] but for any user (e.g. slash-command interactions).
+pub async fn check_user_mod_parts(
+    ctx: &Context,
+    guild_id: GuildId,
+    user_id: UserId,
+    partial: Option<&PartialMember>,
+    cfg: &crate::config::Config,
+) -> bool {
+    // 1. Cached guild + cached member: full role resolution, no network.
+    enum Cached { Decision(bool), Unknown }
+    let cached_decision = {
+        let cached = ctx.cache.guild(guild_id);
+        match cached.as_ref() {
+            Some(guild) => {
+                if guild.owner_id == user_id { Cached::Decision(true) }
+                else if let Some(member) = guild.members.get(&user_id) {
+                    let mut is_mod = cfg.member_is_mod(guild, member);
+                    if !is_mod { if let Some(pm) = partial { is_mod = cfg.partial_is_admin(guild, user_id, pm) || pm.roles.iter().any(|r| cfg.mod_role_ids.contains(&r.get())); } }
+                    Cached::Decision(is_mod)
+                } else { Cached::Unknown }
+            }
+            None => Cached::Unknown,
         }
+    };
+    if let Cached::Decision(d) = cached_decision { return d; }
+
+    // 2. PartialMember attached to the event.
+    if let Some(pm) = partial {
+        if cfg.is_mod_partial(Some(pm)) { return true; }
+        let partial_mod = ctx.cache.guild(guild_id).as_ref()
+            .map(|guild| cfg.partial_is_admin(guild, user_id, pm)
+                || pm.roles.iter().any(|r| cfg.mod_role_ids.contains(&r.get())))
+            .unwrap_or(false);
+        if partial_mod { return true; }
     }
 
-    // 2. Check PartialMember attached to message
-    if cfg.is_mod_partial(msg.member.as_deref()) {
-        return true;
-    }
-
-    // 3. Fallback to HTTP fetch
-    if let Ok(member) = guild_id.member(&ctx.http, msg.author.id).await {
+    // 3. Fallback to HTTP fetch.
+    if let Ok(member) = guild_id.member(&ctx.http, user_id).await {
+        let cached = ctx.cache.guild(guild_id);
+        if let Some(guild) = cached.as_ref() { return cfg.member_is_mod(guild, &member); }
         return cfg.is_mod(&member);
     }
 
     false
+}
+
+/// Fetch image bytes from a URL, sending Discord bot auth where needed.
+///
+/// Discord CDN attachment URLs are pre-signed but newer deployments require an
+/// `Authorization: Bot <token>` header; we try authenticated first, then plain,
+/// and only return bytes for a successful, non-empty response.
+pub async fn fetch_image_bytes(url: &str, bot_token: &str) -> Option<Vec<u8>> {
+    if url.is_empty() {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .ok()?;
+
+    for use_auth in [true, false] {
+        let mut req = client.get(url).header("User-Agent", "ThemisBot");
+        if use_auth && !bot_token.is_empty() {
+            req = req.header("Authorization", format!("Bot {bot_token}"));
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if !bytes.is_empty() {
+                        return Some(bytes.to_vec());
+                    }
+                }
+            }
+        }
+    }
+    None
 }

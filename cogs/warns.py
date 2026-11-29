@@ -10,6 +10,7 @@ from discord.ext import commands
 import logging
 from config.config import WARN_MUTE_AT, WARN_KICK_AT, WARN_BAN_AT
 from utils.utils import is_mod, log_action, mod_embed, utcnow
+from db import db
 from db.db import init_db
 
 log = logging.getLogger("modbot.warns")

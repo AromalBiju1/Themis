@@ -213,31 +213,47 @@ pub async fn unmute(ctx: &Context, msg: &Message, mut args: Args) -> CommandResu
 // ── !purge ────────────────────────────────────────────────────────────────────
 
 #[command]
-#[description = "Delete up to 500 messages. Optionally filter by user."]
+#[description = "Delete up to 100 messages. Optionally filter by user."]
 pub async fn purge(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult {
     if !check_mod(ctx, msg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
-    let amount: u8 = match args.single::<u16>() {
-        Ok(n) if n >= 1 && n <= 500 => n as u8,
-        _ => { msg.reply(&ctx.http, "❌ Amount must be 1-500.").await?; return Ok(()); }
+    // Discord caps message listing at 100 and bulk-delete at 100 per call.
+    let amount: u16 = match args.single::<u16>() {
+        Ok(n) if n >= 1 => n,
+        _ => { msg.reply(&ctx.http, "❌ Amount must be 1-100.").await?; return Ok(()); }
     };
     let filter_uid = crate::utils::parse_target_from_args(&mut args).map(UserId::new).ok();
 
     let messages = msg.channel_id
-        .messages(&ctx.http, GetMessages::new().limit(amount))
+        .messages(&ctx.http, GetMessages::new().limit(amount.min(100) as u8))
         .await?;
 
     let to_delete: Vec<MessageId> = messages
         .iter()
+        .filter(|m| m.id != msg.id) // keep the command message itself
         .filter(|m| filter_uid.map(|uid| m.author.id == uid).unwrap_or(true))
         .map(|m| m.id)
         .collect();
 
     let count = to_delete.len();
-    msg.channel_id.delete_messages(&ctx.http, &to_delete).await?;
-    msg.channel_id.say(&ctx.http, format!("🗑️ Deleted {count} messages.")).await?;
+    // Chunk into groups of 100; Discord rejects >100 per bulk delete.
+    for chunk in to_delete.chunks(100) {
+        if let Err(e) = msg.channel_id.delete_messages(&ctx.http, chunk).await {
+            tracing::warn!("purge: bulk delete failed ({e}); falling back to individual deletes");
+            for id in chunk {
+                let _ = msg.channel_id.delete_message(&ctx.http, *id).await;
+            }
+        }
+    }
+    // Clean up the command message too.
+    let _ = msg.delete(&ctx.http).await;
+    let notice = msg.channel_id.say(&ctx.http, format!("🗑️ Deleted {count} messages.")).await;
+    if let Ok(m) = notice {
+        let http = ctx.http.clone();
+        tokio::spawn(async move { tokio::time::sleep(std::time::Duration::from_secs(4)).await; let _ = m.delete(&http).await; });
+    }
     Ok(())
 }
 
@@ -251,12 +267,15 @@ pub async fn slowmode(ctx: &Context, msg: &Message, mut args: Args) -> CommandRe
         return Ok(());
     }
     let secs: u16 = args.single().unwrap_or(0);
-    // Look up channel from cache directly (not async)
     let ch_id = msg.channel_id;
-    ch_id.edit(&ctx.http, EditChannel::new().rate_limit_per_user(secs)).await?;
-    let text = if secs == 0 { "✅ Slowmode disabled.".to_string() }
-               else          { format!("✅ Slowmode set to {secs}s.") };
-    msg.reply(&ctx.http, text).await?;
+    match ch_id.edit(&ctx.http, EditChannel::new().rate_limit_per_user(secs)).await {
+        Ok(_) => {
+            let text = if secs == 0 { "✅ Slowmode disabled.".to_string() }
+                       else          { format!("✅ Slowmode set to {secs}s.") };
+            msg.reply(&ctx.http, text).await?;
+        }
+        Err(e) => { msg.reply(&ctx.http, format!("❌ Slowmode failed: {e}")).await?; }
+    }
     Ok(())
 }
 
@@ -278,8 +297,8 @@ pub async fn unban(ctx: &Context, msg: &Message, mut args: Args) -> CommandResul
 
     match guild_id.unban(&ctx.http, user_id).await {
         Ok(_) => {
-            let user = ctx.http.get_user(user_id).await?;
-            msg.reply(&ctx.http, format!("✅ Unbanned {}.", user.tag())).await?;
+            let name = match ctx.http.get_user(user_id).await { Ok(u) => u.tag(), Err(_) => user_id.to_string() };
+            msg.reply(&ctx.http, format!("✅ Unbanned {}.", name)).await?;
         }
         Err(Error::Http(ref e)) if e.status_code().map(|c| c.as_u16()) == Some(404) => {
             msg.reply(&ctx.http, "❌ User not found or not banned.").await?;

@@ -142,11 +142,27 @@ pub async fn send_welcome_embed(
 
     let mut msg = CreateMessage::new().content(format!("<@{}>", user.id));
 
-    // Prefer cached permanent image bytes so Discord attachments never expire after 2-3 invites!
+    // Prefer cached permanent image bytes so Discord attachments never expire!
     let local_banner = format!("banners/welcome_{}.png", guild_id.get());
-    let img_bytes = cfg.image_data.clone().or_else(|| {
+    let mut img_bytes = cfg.image_data.clone().or_else(|| {
         std::fs::read(&local_banner).ok()
     });
+
+    // If nothing is cached, try to (re)fetch from the saved URL with bot auth,
+    // so an expired CDN link or previously-wiped cache can still recover.
+    if img_bytes.is_none() {
+        if let Some(ref img_url) = cfg.image_url {
+            if !img_url.is_empty() {
+                let token = {
+                    let data = ctx.data.read().await;
+                    data.get::<crate::BotData>().map(|b| b.config.discord_token.clone()).unwrap_or_default()
+                };
+                if let Some(bytes) = crate::utils::fetch_image_bytes(img_url, &token).await {
+                    img_bytes = Some(bytes);
+                }
+            }
+        }
+    }
 
     if let Some(bytes) = img_bytes {
         let attachment = CreateAttachment::bytes(bytes, "welcome_banner.png");

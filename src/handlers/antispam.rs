@@ -27,7 +27,10 @@ static INVITE_RE: OnceLock<Regex> = OnceLock::new();
 
 fn invite_re() -> &'static Regex {
     INVITE_RE.get_or_init(|| {
-        Regex::new(r"(?i)(discord\.gg|discord\.com/invite)/[a-zA-Z0-9]+").unwrap()
+        // Discord invites across all official + common vanity domains.
+        Regex::new(
+            r"(?i)(https?://)?(www\.)?(discord\.gg|discord\.com/invite|discordapp\.com/invite|dsc\.gg|discord\.me|discord\.io|discord\.li|invite\.gg)/[a-zA-Z0-9-]+",
+        ).unwrap()
     })
 }
 
@@ -38,21 +41,16 @@ pub async fn handle_message(ctx: &Context, msg: &Message) {
         return;
     }
 
-    // Extract config + immune check before any await (CacheRef is !Send)
-    let (spam_limit, spam_window, anti_invite, mod_log, is_immune) = {
+    // Snapshot config, drop the lock before any await.
+    let (spam_limit, spam_window, anti_invite, mod_log, cfg) = {
         let data = ctx.data.read().await;
         let bot_data = data.get::<BotData>().unwrap();
         let cfg = &bot_data.config;
-
-        let is_immune = ctx.cache
-            .guild(msg.guild_id.unwrap())
-            .and_then(|g| g.members.get(&msg.author.id).map(|m| cfg.is_immune(m)))
-            .unwrap_or(false);
-
-        (cfg.spam_msg_limit, cfg.spam_window_secs, cfg.anti_invite, cfg.mod_log_channel, is_immune)
+        (cfg.spam_msg_limit, cfg.spam_window_secs, cfg.anti_invite, cfg.mod_log_channel, cfg.clone())
     };
 
-    if is_immune {
+    // Robust immunity: admins, guild owner, bots, immune roles — never punish them.
+    if crate::utils::check_user_immune(ctx, msg, &cfg).await {
         return;
     }
 
@@ -122,9 +120,17 @@ async fn check_invite(ctx: &Context, msg: &Message, mod_log_channel: u64) {
     }
 
     let _ = msg.delete(&ctx.http).await;
-    let _ = msg.channel_id
+    let warn = msg.channel_id
         .say(&ctx.http, format!("{} Invite links are not allowed.", msg.author.mention()))
         .await;
+    // Auto-remove our warning after a few seconds to keep channels clean.
+    if let Ok(m) = warn {
+        let http = ctx.http.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let _ = m.delete(&http).await;
+        });
+    }
 
     let embed = mod_embed(
         "🔗 Invite Link Blocked",
@@ -201,7 +207,7 @@ async fn enable_raid_mode(
         &[
             ("Reason", &format!("{raid_join_limit} joins in {raid_window_secs}s")),
             ("Action", "Verification level set to HIGHEST"),
-            ("Note",   "Use !raidoff to disable"),
+            ("Note",   "Use $raidoff to disable"),
         ],
     );
     log_action(&ctx.http, mod_log_channel, embed).await;
@@ -236,19 +242,16 @@ pub async fn disable_raid_mode_inner(
     log_action(http, mod_log_channel, embed).await;
 }
 
-// ── !raidoff command ──────────────────────────────────────────────────────────
+// ── $raidoff command ──────────────────────────────────────────────────────────
 
 #[command]
 #[description = "Manually disable raid mode."]
 pub async fn raidoff(ctx: &Context, msg: &Message) -> CommandResult {
     let (is_mod, guild_id) = {
         let data = ctx.data.read().await;
-        let cfg = &data.get::<BotData>().unwrap().config;
-        let is_mod = ctx.cache
-            .guild(msg.guild_id.unwrap_or_default())
-            .and_then(|g| g.members.get(&msg.author.id).map(|m| cfg.is_mod(m)))
-            .unwrap_or(false);
-        (is_mod, msg.guild_id)
+        let cfg = data.get::<BotData>().unwrap().config.clone();
+        drop(data);
+        (crate::utils::check_user_mod(ctx, msg, &cfg).await, msg.guild_id)
     };
 
     if !is_mod {
@@ -265,4 +268,23 @@ pub async fn raidoff(ctx: &Context, msg: &Message) -> CommandResult {
     disable_raid_mode_inner(&http_clone, &data_clone, guild_id).await;
     msg.reply(&ctx.http, "✅ Raid mode disabled.").await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_regex_matches_discord_invites() {
+        let re = invite_re();
+        assert!(re.is_match("join us discord.gg/abc123"));
+        assert!(re.is_match("https://discord.gg/abc-DEF_123"));
+        assert!(re.is_match("https://discord.com/invite/xyz"));
+        assert!(re.is_match("https://discordapp.com/invite/xyz"));
+        assert!(re.is_match("https://www.discord.gg/xyz"));
+        assert!(re.is_match("dsc.gg/server"));
+        assert!(!re.is_match("discord.gg")); // needs a code
+        assert!(!re.is_match("hello world, check discord.com"));
+        assert!(!re.is_match("not a link"));
+    }
 }

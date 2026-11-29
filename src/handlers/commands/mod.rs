@@ -6,6 +6,13 @@ pub mod utility;
 pub mod embed;
 pub mod goodbye;
 pub mod youtube;
+pub mod leveling;
+pub mod filter;
+pub mod custom;
+pub mod ask;
+pub mod poll;
+pub mod remind;
+pub mod snipe;
 
 use serenity::all::*;
 

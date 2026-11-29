@@ -55,6 +55,22 @@ services:
       - key: WARN_BAN_AT
         value: "7"
 
+      # ── AI chat (optional; enables $ask + @mention replies) ──────────────
+      - key: AI_ENABLED
+        value: "true"
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_BASE_URL
+        value: "https://api.openai.com/v1"
+      - key: AI_MODEL
+        value: "gpt-4o-mini"
+      - key: AI_MENTION_REPLY
+        value: "true"
+      - key: AI_CHAT_CHANNELS
+        value: ""
+      - key: AI_SYSTEM_PROMPT
+        value: "You are a helpful Discord assistant."
+
       # ── Database ─────────────────────────────────────────────────────────
       # On free plan the disk is ephemeral — warns reset on redeploy.
       # Attach a Render Disk at /data (starter+ plan) and set DB_PATH=/data/modbot.db

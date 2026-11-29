@@ -98,6 +98,22 @@ pub async fn handle_message_edit(
     log_action(&ctx.http, mod_log_channel, embed).await;
 }
 
+/// Cache a message so we can log its contents if it's later deleted.
+pub async fn cache_message(ctx: &Context, msg: &Message) {
+    let pool = { let data = ctx.data.read().await; data.get::<BotData>().unwrap().db.clone() };
+    let _ = crate::db::cache_message(
+        &pool,
+        msg.id.get() as i64,
+        msg.guild_id.map(|g| g.get() as i64),
+        msg.channel_id.get() as i64,
+        msg.author.id.get() as i64,
+        &msg.author.tag(),
+        msg.author.bot,
+        &msg.content,
+        msg.timestamp.unix_timestamp(),
+    ).await;
+}
+
 /// on_message_delete
 pub async fn handle_message_delete(
     ctx:        &Context,
@@ -109,23 +125,38 @@ pub async fn handle_message_delete(
         return;
     }
 
-    let mod_log_channel = {
+    let (mod_log_channel, pool) = {
         let data = ctx.data.read().await;
-        data.get::<BotData>().unwrap().config.mod_log_channel
+        let b = data.get::<BotData>().unwrap();
+        (b.config.mod_log_channel, b.db.clone())
     };
 
-    // Best effort — message may not be in cache
-    let (author_str, content_str) = ctx.cache
-        .message(channel_id, deleted_id)
-        .filter(|msg| !msg.author.bot)
-        .map(|msg| (
-            format!("{} (`{}`)", msg.author.tag(), msg.author.id),
-            truncate(&msg.content, 1024),
-        ))
-        .unwrap_or_else(|| (
-            format!("Unknown (msg `{deleted_id}`)"),
-            "*not in cache*".to_string(),
-        ));
+    // 1. serenity cache
+    let mut author_str: Option<String> = None;
+    let mut content_str: Option<String> = None;
+    let mut author_bot = false;
+    if let Some(msg) = ctx.cache.message(channel_id, deleted_id) {
+        author_str = Some(format!("{} (`{}`)", msg.author.tag(), msg.author.id));
+        content_str = Some(truncate(&msg.content, 1024));
+        author_bot = msg.author.bot;
+    }
+
+    // 2. own persistent message cache (survives serenity cache misses / admin deletes)
+    if content_str.is_none() {
+        if let Some(c) = crate::db::get_cached_message(&pool, deleted_id.get() as i64).await {
+            author_str = Some(format!("{} (`{}`)", c.author_tag, c.author_id));
+            content_str = Some(truncate(&c.content, 1024));
+            author_bot = c.author_bot;
+        }
+    }
+
+    let author_str = author_str.unwrap_or_else(|| format!("Unknown (msg `{deleted_id}`)"));
+    let content_str = content_str.filter(|s| !s.is_empty()).unwrap_or_else(|| "*not in cache*".to_string());
+
+    // Record for `$snipe`, skipping bots.
+    if !author_bot {
+        let _ = crate::db::record_deleted_message(&pool, channel_id.get() as i64, &author_str, &content_str).await;
+    }
 
     let embed = CreateEmbed::new()
         .title("🗑️ Message Deleted")

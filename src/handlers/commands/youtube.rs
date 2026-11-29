@@ -9,13 +9,15 @@ use crate::{BotData, db, utils::check_user_mod};
 pub struct YoutubeCmds;
 
 #[command]
-#[description = "Configure YouTube upload notifications: !youtube add <channel_id> [#discord_channel] [@ping_role] | remove <channel_id> | list"]
+#[description = "Configure YouTube upload notifications: $youtube add <channel_id> [#discord_channel] [@ping_role] | remove <channel_id> | list"]
 pub async fn youtube(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult {
-    let data = ctx.data.read().await;
-    let bot_data = data.get::<BotData>().unwrap();
-    let cfg = &bot_data.config;
+    let (cfg, pool) = {
+        let data = ctx.data.read().await;
+        let bot_data = data.get::<BotData>().unwrap();
+        (bot_data.config.clone(), bot_data.db.clone())
+    };
 
-    if !check_user_mod(ctx, msg, cfg).await {
+    if !check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
@@ -26,7 +28,7 @@ pub async fn youtube(ctx: &Context, msg: &Message, mut args: Args) -> CommandRes
     };
 
     let sub = args.single::<String>().unwrap_or_default().to_lowercase();
-    let pool = &bot_data.db;
+    let pool = &pool;
 
     match sub.as_str() {
         "add" => {

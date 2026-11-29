@@ -58,6 +58,13 @@ use handlers::{
         warns::WARNCMDS_GROUP,
         welcome::{self as welcome_cmd, WELCOMECMDS_GROUP},
         youtube::{self as youtube_cmd, YOUTUBECMDS_GROUP},
+        leveling::LEVELCMDS_GROUP,
+        filter::FILTERCMDS_GROUP,
+        custom::CUSTOMCMDS_GROUP,
+        ask::AICMDS_GROUP,
+        poll::POLLCMDS_GROUP,
+        remind::REMINDCMDS_GROUP,
+        snipe::SNIPECMDS_GROUP,
     },
 };
 
@@ -97,6 +104,12 @@ impl TypeMapKey for BotData {
     type Value = BotData;
 }
 
+// ── Unrecognised-command hook → custom commands ───────────────────────────────
+
+fn unrecognised_command<'a>(ctx: &'a Context, msg: &'a Message, name: &'a str) -> serenity::futures::future::BoxFuture<'a, ()> {
+    Box::pin(async move { handlers::custom::handle_unrecognised(ctx, msg, name).await })
+}
+
 // ── Event handler ─────────────────────────────────────────────────────────────
 
 struct Handler;
@@ -105,7 +118,13 @@ struct Handler;
 impl EventHandler for Handler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         info!("Logged in as {} (ID: {})", ready.user.name, ready.user.id);
-        handlers::commands::register_all_slash_commands(&ctx).await;
+        // `ready` fires once per shard and again on reconnects; registering
+        // global slash commands repeatedly wastes rate-limit budget (slowness)
+        // and can leave commands in a transient state. Register exactly once.
+        static REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            handlers::commands::register_all_slash_commands(&ctx).await;
+        }
     }
 
     async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
@@ -122,8 +141,17 @@ impl EventHandler for Handler {
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
-        honeypot::handle_message(&ctx, &msg).await;
-        antispam::handle_message(&ctx, &msg).await;
+        // Run independent handlers concurrently to reduce per-message latency.
+        let (a, b) = (&ctx, &msg);
+        tokio::join!(
+            honeypot::handle_message(a, b),
+            antispam::handle_message(a, b),
+            handlers::filters::handle_message(a, b),
+            handlers::leveling::handle_message(a, b),
+            handlers::ai::handle_mention(a, b),
+        );
+        // Persist for reliable deleted-message logging + custom commands cache.
+        handlers::logging::cache_message(a, b).await;
     }
 
     async fn guild_member_addition(&self, ctx: Context, member: Member) {
@@ -162,6 +190,18 @@ impl EventHandler for Handler {
         guild_id:   Option<GuildId>,
     ) {
         logging::handle_message_delete(&ctx, channel_id, deleted_id, guild_id).await;
+    }
+
+    async fn message_delete_bulk(
+        &self,
+        ctx: Context,
+        channel_id: ChannelId,
+        multiple_deleted_messages_ids: Vec<MessageId>,
+        guild_id: Option<GuildId>,
+    ) {
+        for id in multiple_deleted_messages_ids {
+            logging::handle_message_delete(&ctx, channel_id, id, guild_id).await;
+        }
     }
 
     async fn guild_ban_addition(&self, ctx: Context, guild_id: GuildId, user: User) {
@@ -209,7 +249,12 @@ async fn main() -> anyhow::Result<()> {
     let pool = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename(&cfg.db_path)
-            .create_if_missing(true),
+            .create_if_missing(true)
+            // WAL + busy timeout: readers don't block writers; concurrent
+            // handlers don't stall on a locked database (response speed).
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            .busy_timeout(std::time::Duration::from_secs(5)),
     )
     .await?;
     db::init_db(&pool).await?;
@@ -219,6 +264,7 @@ async fn main() -> anyhow::Result<()> {
     // Set up the serenity framework with prefix commands
     let framework = StandardFramework::new()
         .help(&MY_HELP)
+        .unrecognised_command(unrecognised_command)
         .group(&MODCMDS_GROUP)
         .group(&WARNCMDS_GROUP)
         .group(&WELCOMECMDS_GROUP)
@@ -227,9 +273,16 @@ async fn main() -> anyhow::Result<()> {
         .group(&UTILITYCMDS_GROUP)
         .group(&EMBEDCMDS_GROUP)
         .group(&YOUTUBECMDS_GROUP)
+        .group(&LEVELCMDS_GROUP)
+        .group(&FILTERCMDS_GROUP)
+        .group(&CUSTOMCMDS_GROUP)
+        .group(&AICMDS_GROUP)
+        .group(&POLLCMDS_GROUP)
+        .group(&REMINDCMDS_GROUP)
+        .group(&SNIPECMDS_GROUP)
         .group(&RAID_GROUP);
 
-    framework.configure(Configuration::new().prefix("$"));
+    framework.configure(Configuration::new().prefixes(vec!["$", "!"]).case_insensitivity(true));
 
     // Build intents
     let intents = GatewayIntents::GUILDS
@@ -258,6 +311,9 @@ async fn main() -> anyhow::Result<()> {
         data.insert::<SpamTracker>(SpamTracker(Arc::new(DashMap::new())));
         data.insert::<RaidState>(RaidState(Arc::new(Mutex::new((VecDeque::new(), false)))));
     }
+
+    // Spawn background reminder delivery.
+    handlers::reminders::start_reminder_loop(client.http.clone(), pool.clone());
 
     // Spawn background YouTube poller
     youtube::start_youtube_poller(pool.clone(), client.http.clone());

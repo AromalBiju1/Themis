@@ -22,34 +22,30 @@ pub async fn warn(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult
     let reason = args.rest().trim().to_string();
     let reason = if reason.is_empty() { "No reason provided".to_string() } else { reason };
 
-    // Extract all cache data and drop CacheRef before any .await
-    let (is_mod, target_is_admin, target_tag, mod_log_channel, guild_id, author_tag) = {
+    // Snapshot config, drop the lock before any await.
+    let (cfg, mod_log_channel, guild_id, author_tag) = {
         let data = ctx.data.read().await;
-        let cfg = &data.get::<BotData>().unwrap().config;
-        let guild_ref = ctx.cache.guild(msg.guild_id.unwrap_or_default());
-        let guild = match guild_ref.as_ref() {
-            Some(g) => g,
-            None => return Ok(()),
-        };
+        let cfg = data.get::<BotData>().unwrap().config.clone();
+        let mlc = cfg.mod_log_channel;
+        let gid = match msg.guild_id { Some(g) => g, None => return Ok(()) };
+        (cfg, mlc, gid, msg.author.tag())
+    };
 
-        let is_mod = guild.members.get(&msg.author.id)
-            .map(|m| cfg.is_mod(m))
-            .unwrap_or(false);
-
-        let (target_is_admin, target_tag) = guild.members.get(&target_id)
-            .map(|m| (
-                m.permissions.map(|p| p.administrator()).unwrap_or(false),
-                m.user.tag(),
-            ))
-            .unwrap_or((false, target_id.to_string()));
-
-        (is_mod, target_is_admin, target_tag, cfg.mod_log_channel, msg.guild_id.unwrap(), msg.author.tag())
-    }; // CacheRef dropped here
-
+    let is_mod = crate::utils::check_user_mod(ctx, msg, &cfg).await;
     if !is_mod {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
+
+    // Cannot warn administrators / guild owner. Resolve roles against guild.
+    let (target_is_admin, target_tag) = {
+        let cached = ctx.cache.guild(guild_id);
+        let guild = match cached.as_ref() { Some(g) => g, None => return Ok(()) };
+        let target_tag = guild.members.get(&target_id).map(|m| m.user.tag()).unwrap_or_else(|| target_id.to_string());
+        let is_admin = if let Some(m) = guild.members.get(&target_id) { cfg.member_is_admin(guild, m) } else { false };
+        (is_admin, target_tag)
+    };
+
     if target_is_admin {
         msg.reply(&ctx.http, "❌ Cannot warn an admin.").await?;
         return Ok(());
@@ -125,17 +121,13 @@ pub async fn warns(ctx: &Context, msg: &Message, mut args: Args) -> CommandResul
         Err(_) => { msg.reply(&ctx.http, "❌ Provide a member mention or ID.").await?; return Ok(()); }
     };
 
-    let (is_mod, _mod_log_channel, guild_id) = {
+    let (cfg, guild_id) = {
         let data = ctx.data.read().await;
-        let cfg = &data.get::<BotData>().unwrap().config;
-        let is_mod = ctx.cache
-            .guild(msg.guild_id.unwrap_or_default())
-            .and_then(|g| g.members.get(&msg.author.id).map(|m| cfg.is_mod(m)))
-            .unwrap_or(false);
-        (is_mod, cfg.mod_log_channel, msg.guild_id.unwrap())
+        let cfg = data.get::<BotData>().unwrap().config.clone();
+        (cfg, msg.guild_id.unwrap_or_default())
     };
 
-    if !is_mod {
+    if !crate::utils::check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
@@ -177,16 +169,12 @@ pub async fn unwarn(ctx: &Context, msg: &Message, mut args: Args) -> CommandResu
         Err(_) => { msg.reply(&ctx.http, "❌ Provide a warn ID.").await?; return Ok(()); }
     };
 
-    let is_mod = {
+    let cfg = {
         let data = ctx.data.read().await;
-        let cfg = &data.get::<BotData>().unwrap().config;
-        ctx.cache
-            .guild(msg.guild_id.unwrap_or_default())
-            .and_then(|g| g.members.get(&msg.author.id).map(|m| cfg.is_mod(m)))
-            .unwrap_or(false)
+        data.get::<BotData>().unwrap().config.clone()
     };
 
-    if !is_mod {
+    if !crate::utils::check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
@@ -211,17 +199,13 @@ pub async fn clearwarns(ctx: &Context, msg: &Message, mut args: Args) -> Command
         Err(_) => { msg.reply(&ctx.http, "❌ Provide a member mention or ID.").await?; return Ok(()); }
     };
 
-    let (is_mod, guild_id) = {
+    let (cfg, guild_id) = {
         let data = ctx.data.read().await;
-        let cfg = &data.get::<BotData>().unwrap().config;
-        let is_mod = ctx.cache
-            .guild(msg.guild_id.unwrap_or_default())
-            .and_then(|g| g.members.get(&msg.author.id).map(|m| cfg.is_mod(m)))
-            .unwrap_or(false);
-        (is_mod, msg.guild_id.unwrap())
+        let cfg = data.get::<BotData>().unwrap().config.clone();
+        (cfg, msg.guild_id.unwrap_or_default())
     };
 
-    if !is_mod {
+    if !crate::utils::check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }

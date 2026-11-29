@@ -9,13 +9,15 @@ use crate::{BotData, db, utils::check_user_mod, handlers::welcome::send_welcome_
 pub struct WelcomeCmds;
 
 #[command]
-#[description = "Configure welcome settings: !welcome channel #ch | text <msg> | image <url> | toggle | status"]
+#[description = "Configure welcome settings: $welcome channel #ch | text <msg> | image <url> | toggle | status"]
 pub async fn welcome(ctx: &Context, msg: &Message, mut args: Args) -> CommandResult {
-    let data = ctx.data.read().await;
-    let bot_data = data.get::<BotData>().unwrap();
-    let cfg = &bot_data.config;
+    let (cfg, pool) = {
+        let data = ctx.data.read().await;
+        let bot_data = data.get::<BotData>().unwrap();
+        (bot_data.config.clone(), bot_data.db.clone())
+    };
 
-    if !check_user_mod(ctx, msg, cfg).await {
+    if !check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
@@ -29,7 +31,7 @@ pub async fn welcome(ctx: &Context, msg: &Message, mut args: Args) -> CommandRes
     if sub == "set" {
         sub = args.single::<String>().unwrap_or_default().to_lowercase();
     }
-    let pool = &bot_data.db;
+    let pool = &pool;
 
     match sub.as_str() {
         "channel" | "ch" | "set_channel" | "setchannel" => {
@@ -59,14 +61,25 @@ pub async fn welcome(ctx: &Context, msg: &Message, mut args: Args) -> CommandRes
                 msg.reply(&ctx.http, "❌ Please attach an image file or provide an image URL.").await?;
                 return Ok(());
             }
-            let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap_or_default();
-            let image_bytes = match client.get(&url).send().await {
-                Ok(resp) => resp.bytes().await.ok().map(|b| b.to_vec()),
-                Err(_) => None,
-            };
 
+            // Prefer a serenity attachment download (handles Discord CDN auth),
+            // then fall back to authenticated URL fetch. Never cache error bodies.
+            let mut image_bytes: Option<Vec<u8>> = None;
+            if let Some(att) = msg.attachments.first() {
+                image_bytes = att.download().await.ok().filter(|b| !b.is_empty());
+            }
+            if image_bytes.is_none() {
+                image_bytes = crate::utils::fetch_image_bytes(&url, &cfg.discord_token).await;
+            }
+
+            // If the download failed we pass `None`, and `set_welcome_image`
+            // keeps any previously cached bytes (it never wipes them).
             db::set_welcome_image(pool, guild_id.get() as i64, &url, image_bytes.as_deref()).await?;
-            msg.reply(&ctx.http, "✅ Welcome banner image updated and permanently cached! (It will no longer expire after invites).").await?;
+            let cached = image_bytes.is_some();
+            msg.reply(&ctx.http, format!(
+                "✅ Welcome banner image updated{}.",
+                if cached { " and permanently cached! (It will no longer expire)" } else { " (URL saved; couldn't cache bytes, it may expire)" }
+            )).await?;
         }
         "toggle" => {
             let enabled = db::toggle_welcome(pool, guild_id.get() as i64).await?;
@@ -90,13 +103,13 @@ pub async fn welcome(ctx: &Context, msg: &Message, mut args: Args) -> CommandRes
 
                 msg.channel_id.send_message(&ctx.http, CreateMessage::new().embed(embed)).await?;
             } else {
-                msg.reply(&ctx.http, "⚠️ No welcome configuration set yet. Use `!welcome channel #ch` to start.").await?;
+                msg.reply(&ctx.http, "⚠️ No welcome configuration set yet. Use `$welcome channel #ch` to start.").await?;
             }
         }
         _ => {
             msg.reply(
                 &ctx.http,
-                "ℹ️ Usage:\n• `!welcome channel #channel` - Set welcome channel\n• `!welcome text <message>` - Set welcome text\n• `!welcome image <url>` - Set banner image URL\n• `!welcome toggle` - Enable/Disable\n• `!welcome status` - View settings\n• `!welcometest` - Send preview",
+                "ℹ️ Usage:\n• `$welcome channel #channel` - Set welcome channel\n• `$welcome text <message>` - Set welcome text\n• `$welcome image <url>` - Set banner image URL\n• `$welcome toggle` - Enable/Disable\n• `$welcome status` - View settings\n• `$welcometest` - Send preview",
             ).await?;
         }
     }
@@ -107,11 +120,13 @@ pub async fn welcome(ctx: &Context, msg: &Message, mut args: Args) -> CommandRes
 #[command]
 #[description = "Send a test welcome message embed in the configured channel."]
 pub async fn welcometest(ctx: &Context, msg: &Message) -> CommandResult {
-    let data = ctx.data.read().await;
-    let bot_data = data.get::<BotData>().unwrap();
-    let cfg = &bot_data.config;
+    let (cfg, pool) = {
+        let data = ctx.data.read().await;
+        let bot_data = data.get::<BotData>().unwrap();
+        (bot_data.config.clone(), bot_data.db.clone())
+    };
 
-    if !check_user_mod(ctx, msg, cfg).await {
+    if !check_user_mod(ctx, msg, &cfg).await {
         msg.reply(&ctx.http, "❌ No permission.").await?;
         return Ok(());
     }
@@ -121,11 +136,11 @@ pub async fn welcometest(ctx: &Context, msg: &Message) -> CommandResult {
         None => return Ok(()),
     };
 
-    let welcome_cfg = db::get_welcome_config(&bot_data.db, guild_id.get() as i64).await?;
+    let welcome_cfg = db::get_welcome_config(&pool, guild_id.get() as i64).await?;
     let welcome_cfg = match welcome_cfg {
         Some(c) => c,
         None => {
-            msg.reply(&ctx.http, "❌ Welcome channel is not set yet. Use `!welcome channel #channel` first.").await?;
+            msg.reply(&ctx.http, "❌ Welcome channel is not set yet. Use `$welcome channel #channel` first.").await?;
             return Ok(());
         }
     };
@@ -148,8 +163,12 @@ pub async fn handle_interaction(ctx: &Context, interaction: Interaction) {
         None => return,
     };
 
-    let data = ctx.data.read().await;
-    let bot_data = data.get::<BotData>().unwrap();
+    // Snapshot config + db handle, then drop the lock before any await.
+    let (cfg, pool) = {
+        let data = ctx.data.read().await;
+        let bot_data = data.get::<BotData>().unwrap();
+        (bot_data.config.clone(), bot_data.db.clone())
+    };
 
     let guild_id = match command.guild_id {
         Some(g) => g,
@@ -158,22 +177,21 @@ pub async fn handle_interaction(ctx: &Context, interaction: Interaction) {
 
     match command.data.name.as_str() {
         "welcometest" => {
-            let welcome_cfg = match db::get_welcome_config(&bot_data.db, guild_id.get() as i64).await {
+            if !slash_is_mod(ctx, &command, &cfg).await { return; }
+            let _ = command.defer_ephemeral(&ctx.http).await;
+            let welcome_cfg = match db::get_welcome_config(&pool, guild_id.get() as i64).await {
                 Ok(Some(c)) => c,
                 _ => {
-                    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                        CreateInteractionResponseMessage::new().content("❌ Welcome settings not configured yet. Use `/welcome set_channel #channel` first.").ephemeral(true)
-                    )).await;
+                    let _ = command.edit_response(&ctx.http, EditInteractionResponse::new().content("❌ Welcome settings not configured yet. Use `/welcome set_channel` first.")).await;
                     return;
                 }
             };
             let target_ch = if welcome_cfg.channel_id > 0 { ChannelId::new(welcome_cfg.channel_id as u64) } else { command.channel_id };
             send_welcome_embed(ctx, guild_id, &command.user, target_ch, &welcome_cfg).await;
-            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                CreateInteractionResponseMessage::new().content(format!("✅ Test welcome message sent to <#{}>!", target_ch)).ephemeral(true)
-            )).await;
+            let _ = command.edit_response(&ctx.http, EditInteractionResponse::new().content(format!("✅ Test welcome message sent to <#{}>!", target_ch))).await;
         }
         "welcome" => {
+            if !slash_is_mod(ctx, &command, &cfg).await { return; }
             let options = &command.data.options;
             if let Some(sub) = options.first() {
                 match sub.name.as_str() {
@@ -192,14 +210,10 @@ pub async fn handle_interaction(ctx: &Context, interaction: Interaction) {
                         };
 
                         if let Some(c) = ch {
-                            let _ = db::set_welcome_channel(&bot_data.db, guild_id.get() as i64, c.get() as i64).await;
-                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new().content(format!("✅ Welcome channel set to <#{}>.", c)).ephemeral(true)
-                            )).await;
+                            let _ = db::set_welcome_channel(&pool, guild_id.get() as i64, c.get() as i64).await;
+                            respond_ephemeral(ctx, &command, &format!("✅ Welcome channel set to <#{}>.", c)).await;
                         } else {
-                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new().content("❌ Please select a valid channel.").ephemeral(true)
-                            )).await;
+                            respond_ephemeral(ctx, &command, "❌ Please select a valid channel.").await;
                         }
                     }
                     "set_text" => {
@@ -213,24 +227,25 @@ pub async fn handle_interaction(ctx: &Context, interaction: Interaction) {
                         };
 
                         if let Some(text) = msg_text {
-                            let _ = db::set_welcome_text(&bot_data.db, guild_id.get() as i64, text).await;
-                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new().content("✅ Welcome message text updated.").ephemeral(true)
-                            )).await;
+                            let _ = db::set_welcome_text(&pool, guild_id.get() as i64, text).await;
+                            respond_ephemeral(ctx, &command, "✅ Welcome message text updated.").await;
                         } else {
-                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new().content("❌ Please provide welcome message text.").ephemeral(true)
-                            )).await;
+                            respond_ephemeral(ctx, &command, "❌ Please provide welcome message text.").await;
                         }
                     }
                     "set_image" => {
+                        // Defer first: downloading + caching can exceed Discord's 3s window.
+                        let _ = command.defer_ephemeral(&ctx.http).await;
+
                         let mut img_url = None;
+                        let mut attachment = None;
                         if let CommandDataOptionValue::SubCommand(ref sub_opts) = sub.value {
                             for o in sub_opts {
                                 match &o.value {
                                     CommandDataOptionValue::Attachment(att_id) => {
                                         if let Some(att) = command.data.resolved.attachments.get(att_id) {
                                             img_url = Some(att.url.clone());
+                                            attachment = Some(att.clone());
                                             break;
                                         }
                                     }
@@ -245,56 +260,76 @@ pub async fn handle_interaction(ctx: &Context, interaction: Interaction) {
                         }
 
                         if let Some(url) = img_url {
-                            let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap_or_default();
-                            let image_bytes = match client.get(&url).send().await {
-                                Ok(resp) => resp.bytes().await.ok().map(|b| b.to_vec()),
-                                Err(_) => None,
-                            };
+                            // Prefer serenity attachment download; else authenticated fetch.
+                            let mut image_bytes: Option<Vec<u8>> = None;
+                            if let Some(att) = attachment.as_ref() {
+                                image_bytes = att.download().await.ok().filter(|b| !b.is_empty());
+                            }
+                            if image_bytes.is_none() {
+                                image_bytes = crate::utils::fetch_image_bytes(&url, &cfg.discord_token).await;
+                            }
 
-                            let _ = db::set_welcome_image(&bot_data.db, guild_id.get() as i64, &url, image_bytes.as_deref()).await;
-                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new().content("✅ Welcome banner image updated and permanently cached! (It will no longer expire after invites).").ephemeral(true)
-                            )).await;
+                            let _ = db::set_welcome_image(&pool, guild_id.get() as i64, &url, image_bytes.as_deref()).await;
+                            let cached = image_bytes.is_some();
+                            let _ = command.edit_response(&ctx.http, EditInteractionResponse::new().content(format!(
+                                "✅ Welcome banner image updated{}.",
+                                if cached { " and permanently cached! (It will no longer expire)" } else { " (URL saved; couldn't cache bytes, it may expire)" }
+                            ))).await;
                         } else {
-                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new().content("❌ Please upload an image file or provide an image URL.").ephemeral(true)
-                            )).await;
+                            let _ = command.edit_response(&ctx.http, EditInteractionResponse::new().content("❌ Please upload an image file or provide an image URL.")).await;
                         }
                     }
                     "toggle" => {
-                        let enabled = db::toggle_welcome(&bot_data.db, guild_id.get() as i64).await.unwrap_or(false);
+                        let enabled = db::toggle_welcome(&pool, guild_id.get() as i64).await.unwrap_or(false);
                         let status = if enabled { "enabled" } else { "disabled" };
-                        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                            CreateInteractionResponseMessage::new().content(format!("✅ Welcome messages are now **{}**.", status)).ephemeral(true)
-                        )).await;
+                        respond_ephemeral(ctx, &command, &format!("✅ Welcome messages are now **{}**.", status)).await;
                     }
                     "status" => {
-                        if let Ok(Some(c)) = db::get_welcome_config(&bot_data.db, guild_id.get() as i64).await {
+                        if let Ok(Some(c)) = db::get_welcome_config(&pool, guild_id.get() as i64).await {
                             let embed = CreateEmbed::new()
                                 .title("⚙️ Welcome Settings")
                                 .color(Color::BLURPLE)
                                 .field("Status", if c.enabled { "Enabled" } else { "Disabled" }, true)
                                 .field("Channel", if c.channel_id > 0 { format!("<#{}>", c.channel_id) } else { "Not set".to_string() }, true)
-                                .field("Image Banner", c.image_url.unwrap_or_else(|| "None".to_string()), false)
+                                .field("Image Banner", c.image_url.clone().unwrap_or_else(|| "None".to_string()), false)
+                                .field("Cached Image", if c.image_data.is_some() { "Yes (never expires)" } else { "No" }, true)
                                 .field("Text Template", format!("```\n{}\n```", c.message), false);
 
-                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new().embed(embed).ephemeral(true)
-                            )).await;
+                            respond_ephemeral_embed(ctx, &command, embed).await;
                         } else {
-                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                CreateInteractionResponseMessage::new().content("⚠️ No welcome settings configured.").ephemeral(true)
-                            )).await;
+                            respond_ephemeral(ctx, &command, "⚠️ No welcome settings configured.").await;
                         }
                     }
                     _ => {
-                        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                            CreateInteractionResponseMessage::new().content("✅ Setting updated.").ephemeral(true)
-                        )).await;
+                        respond_ephemeral(ctx, &command, "⚠️ Unknown welcome subcommand.").await;
                     }
                 }
             }
         }
         _ => {}
     }
+}
+
+async fn slash_is_mod(ctx: &Context, command: &CommandInteraction, cfg: &crate::config::Config) -> bool {
+    let Some(guild_id) = command.guild_id else { return false; };
+    let member: Option<PartialMember> = command.member.as_deref().map(|m| PartialMember::from(m.clone()));
+    if crate::utils::check_user_mod_parts(ctx, guild_id, command.user.id, member.as_ref(), cfg).await {
+        return true;
+    }
+    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+        CreateInteractionResponseMessage::new().content("❌ No permission.").ephemeral(true)
+    )).await;
+    false
+}
+
+async fn respond_ephemeral(ctx: &Context, command: &CommandInteraction, content: &str) {
+    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+        CreateInteractionResponseMessage::new().content(content).ephemeral(true)
+    )).await;
+}
+
+async fn respond_ephemeral_embed(ctx: &Context, command: &CommandInteraction, embed: CreateEmbed) {
+    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+        CreateInteractionResponseMessage::new().embed(embed).ephemeral(true)
+    )).await;
 }
