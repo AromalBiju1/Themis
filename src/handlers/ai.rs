@@ -41,7 +41,11 @@ pub async fn chat(cfg: &Config, user_prompt: &str, history: &[(String, String)])
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        anyhow::bail!("AI provider returned {status}: {}", truncate(&text, 300));
+        // NEVER surface raw provider error bodies to Discord: some providers
+        // echo request details (including the API key). Log redacted server-side
+        // only; return a generic message.
+        tracing::warn!("AI provider {status}: {}", redact(&truncate(&text, 300)));
+        anyhow::bail!("AI provider request failed ({status}). Check server logs; nothing sensitive was posted.");
     }
 
     let v: serde_json::Value = serde_json::from_str(&text)?;
@@ -61,6 +65,72 @@ pub async fn chat(cfg: &Config, user_prompt: &str, history: &[(String, String)])
 
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max { s.to_string() } else { format!("{}…", &s[..max]) }
+}
+
+/// Redact common secret formats (Gemini `AIza…`, OpenAI `sk-…`, bearer tokens,
+/// `key=`/`api_key=`, `Authorization`) from any string before logging/output.
+pub fn redact(s: &str) -> String {
+    let mut out = s.to_string();
+    // Gemini / Google API keys start with AIza
+    out = redact_pattern(out, "AIza", &[' ', '"', '\'', ',', '}', '\n', '&', '\\']);
+    // OpenAI-style keys
+    out = redact_prefix_token(out, "sk-");
+    // bearer / auth headers
+    let lower = out.to_lowercase();
+    for needle in ["bearer ", "authorization:", "authorization=", "x-goog-api-key", "x-api-key", "api_key=", "apikey=", "key="] {
+        if lower.contains(needle) { /* handled below by token redaction */ }
+    }
+    out = redact_kv(out, "key");
+    out = redact_kv(out, "api_key");
+    out = redact_kv(out, "apikey");
+    out = redact_kv(out, "x-goog-api-key");
+    out = redact_kv(out, "x-api-key");
+    out = redact_kv(out, "authorization");
+    out
+}
+
+fn redact_pattern(mut s: String, prefix: &str, stops: &[char]) -> String {
+    let mut search_from = 0;
+    while let Some(pos) = s[search_from..].find(prefix) {
+        let abs = search_from + pos;
+        let after = abs + prefix.len();
+        let rest = &s[after..];
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices() {
+            if stops.contains(&c) { end = i; break; }
+        }
+        // include prefix length of token body; redact whole token
+        let token_end = after + end;
+        // only redact if there's actually a token body after the prefix
+        if token_end > after {
+            s.replace_range(abs..token_end, "[REDACTED]");
+            search_from = abs + "[REDACTED]".len();
+        } else { search_from = after; }
+    }
+    s
+}
+
+fn redact_prefix_token(s: String, prefix: &str) -> String { redact_pattern(s, prefix, &[' ', '"', '\'', ',', '}', '\n', '&', '\\']) }
+
+fn redact_kv(mut s: String, key: &str) -> String {
+    let mut search_from = 0;
+    let needle = format!("{key}=");
+    loop {
+        let hay = s.to_lowercase();
+        match hay[search_from..].find(&needle) {
+            None => break,
+            Some(pos) => {
+                let abs = search_from + pos;
+                let val_start = abs + needle.len();
+                let rest = &s[val_start..];
+                let mut end = rest.len();
+                for (i, c) in rest.char_indices() { if [' ', '"', '\'', ',', '}', '\n', '&', '\\', ';'].contains(&c) { end = i; break; } }
+                if val_start + end > val_start { s.replace_range(val_start..val_start+end, "[REDACTED]"); }
+                search_from = val_start + "[REDACTED]".len().min(s.len()-val_start);
+            }
+        }
+    }
+    s
 }
 
 /// Split a long reply into Discord-safe chunks (<=1900 chars, prefer newline/space breaks).
@@ -121,6 +191,6 @@ pub async fn handle_mention(ctx: &Context, msg: &Message) {
                 let _ = msg.reply(&ctx.http, chunk).await;
             }
         }
-        Err(e) => { let _ = msg.reply(&ctx.http, format!("❌ AI error: {e}")).await; }
+        Err(e) => { let _ = msg.reply(&ctx.http, format!("❌ AI error: {}", redact(&e.to_string()))).await; }
     }
 }

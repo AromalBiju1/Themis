@@ -23,7 +23,7 @@ pub async fn ask(ctx: &Context, msg: &Message, args: Args) -> CommandResult {
                 let _ = msg.reply(&ctx.http, chunk).await;
             }
         }
-        Err(e) => { msg.reply(&ctx.http, format!("❌ AI error: {e}")).await?; }
+        Err(e) => { msg.reply(&ctx.http, format!("❌ AI error: {}", crate::handlers::ai::redact(&e.to_string()))).await?; }
     }
     Ok(())
 }
