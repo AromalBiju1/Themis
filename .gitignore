@@ -13,6 +13,9 @@ target/
 # Logs
 *.log
 
+# Runtime cache
+banners/
+
 # Python
 __pycache__/
 *.py[cod]

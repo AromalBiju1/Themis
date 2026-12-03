@@ -15,6 +15,11 @@ venv/
 *.db-shm
 *.db-wal
 
+# Runtime / legacy / scripts
+banners/
+legacy/
+scripts/
+
 # Logs
 *.log
 

@@ -1,6 +1,6 @@
 # Themis — Multipurpose Discord Moderation Bot (Rust)
 
-Production bot is the **Rust (serenity + sqlx/SQLite)** app in `src/`. Command prefix is **`$`**. (A legacy Python/discord.py bot also lives in `main.py` + `cogs/`.)
+Production bot is the **Rust (serenity + sqlx/SQLite)** app in `src/`. Command prefix is **`$`**. (A legacy Python/discord.py bot also lives in `legacy/main.py` + `legacy/cogs/`, and local RPC utility in `scripts/presence.py`.)
 
 ## Features
 | Area | What it does |
